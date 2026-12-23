@@ -1,0 +1,19 @@
+[project]
+name = "invisibility-cloak"
+version = "0.1.0"
+description = "Live webcam invisibility cloak for a yellow cloth (OpenCV)"
+authors = [
+    { name = "Rajpurohit Vijesh", email = "rajpurohitvijesh@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26,<3",
+    "opencv-python>=4.11,<5",
+]
+
+[project.scripts]
+invisibility-cloak = "invisibility_cloak:main"
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13.0"]
+build-backend = "uv_build"

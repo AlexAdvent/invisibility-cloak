@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Room pictures and cloth colours remembered between runs (photos of your room)
+saved/

@@ -242,6 +242,42 @@ class StreamTests(unittest.TestCase):
         self.assertTrue(stream.released)
 
 
+class FakeWriter:
+    """Stands in for cv2.VideoWriter and keeps what was written."""
+
+    def __init__(self):
+        self.frames, self.released = [], False
+
+    def write(self, frame):
+        self.frames.append(frame.copy())
+
+    def release(self):
+        self.released = True
+
+
+class RecorderTests(unittest.TestCase):
+    def test_video_keeps_real_speed_and_an_even_size(self):
+        writer = FakeWriter()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(app, "open_writer", return_value=writer) as opened:
+            recorder = app.Recorder(fps=10)
+            recorder.start(Path(tmp) / "clip.mp4", (641, 361), now=0)
+            self.assertEqual(opened.call_args.args[1:], ((360, 640), 10))  # H.264: even sides.
+            first = np.zeros((641, 361, 3), np.uint8)
+            later = np.full_like(first, 9)
+            recorder.write(first, 0.0)
+            recorder.write(first, 0.05)  # Camera faster than the video: left out.
+            recorder.write(later, 0.31)  # Camera slower: repeated to fill 0.1-0.3 s.
+            self.assertAlmostEqual(recorder.seconds(0.31), 0.31)
+            path, seconds = recorder.stop()
+        self.assertEqual((path.name, seconds), ("clip.mp4", 0.4))
+        self.assertTrue(writer.released)
+        self.assertFalse(recorder.active)
+        self.assertIsNone(recorder.stop())
+        self.assertEqual([frame.shape for frame in writer.frames], [(640, 360, 3)] * 4)
+        self.assertEqual([int(frame.max()) for frame in writer.frames], [0, 9, 9, 9])
+
+
 class SavedSettingsTests(unittest.TestCase):
     def test_load_saved_reads_back_and_ignores_broken_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,6 +383,54 @@ class AppTests(unittest.TestCase):
                                  (255, 0))
                 camera.set.assert_not_called()
                 camera.release.assert_called_once()
+
+    def test_r_records_the_effect_at_full_phone_size_without_labels(self):
+        url = "http://10.0.0.5:8080/video"
+        ramp = np.tile(np.linspace(30, 220, 1920).astype(np.uint8), (1080, 1))
+        room = cv2.merge([ramp, ramp, ramp])  # Grey, so nothing in the room is keyed.
+        cloth = room.copy()
+        cloth[400:700, 800:1200] = hsv_frame((22, 150, 200), (300, 400))
+        scene = {"frame": room}
+        writer = FakeWriter()
+        real_chip = app.chip
+        with tempfile.TemporaryDirectory() as videos, ExitStack() as stack:
+            camera, _, show, destroy, keys = self.setup_app(stack)
+
+            def read():
+                time.sleep(0.002)
+                return True, scene["frame"]
+
+            camera.read.side_effect = read
+            script = iter([-1, ord("k"), -1, ord("r"), -1, ord("r"), ord("q")])
+
+            def press():
+                pressed = next(script)
+                if pressed == ord("k"):
+                    scene["frame"] = cloth  # Room accepted: come back with the cloth.
+                return pressed
+
+            keys.side_effect = press
+            chips = stack.enter_context(patch.object(app, "chip", wraps=real_chip))
+            opened = stack.enter_context(patch.object(app, "open_writer", return_value=writer))
+            self.assertEqual(app.run(["--camera", url, "--rotate", "90", "--countdown", "0",
+                                      "--samples", "1", "--record-dir", videos]), 0)
+        path, size, fps = opened.call_args.args
+        self.assertEqual((Path(path).parent, size, fps), (Path(videos), (1080, 1920), 30))
+        self.assertRegex(Path(path).name, r"^cloak-\d{8}-\d{6}\.mp4$")
+        self.assertTrue(writer.released)
+        self.assertEqual(show.call_args.args[1].shape, (640, 360, 3))  # The window stays small.
+        video = writer.frames[-1]
+        expected = cv2.rotate(room, cv2.ROTATE_90_CLOCKWISE)
+        self.assertEqual(video.shape, (1920, 1080, 3))
+        where = np.zeros((1080, 1920), np.uint8)
+        where[400:700, 800:1200] = 1
+        inside = cv2.erode(cv2.rotate(where, cv2.ROTATE_90_CLOCKWISE),
+                           np.ones((61, 61), np.uint8)) > 0
+        self.assertLessEqual(np.abs(video[inside].astype(int) - expected[inside]).max(), 3)
+        np.testing.assert_array_equal(video[:200, :600], expected[:200, :600])  # No labels.
+        texts = [call.args[1] for call in chips.call_args_list]
+        self.assertIn("REC 0:00", texts)
+        self.assertIn("INVISIBILITY CLOAK", texts)  # The window keeps its labels.
 
     def test_room_picture_waits_for_k_and_warns_about_the_cloth(self):
         with ExitStack() as stack:

@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 import json
 import math
 from pathlib import Path
+import queue
 import sys
 import threading
 import time
@@ -19,6 +20,10 @@ import cv2
 import numpy as np
 
 WINDOW = "Invisibility Cloak"
+# Videos are recorded at the camera's own resolution, up to this size: 1080x1920 is
+# what Instagram Reels and other vertical video use.
+RECORD_MAX = (1920, 1080)
+RECORD_FPS = 30
 MASK = "Cloth mask"
 MINT = (185, 255, 65)
 WARN = (70, 90, 255)
@@ -57,7 +62,7 @@ TRACKBARS = (("Hue low", "h_lo", 179), ("Hue high", "h_hi", 179),
              ("Sat min", "s_min", 255), ("Sat max", "s_max", 255),
              ("Val min", "v_min", 255))
 # Key hints, each short enough for a 360-pixel-wide portrait picture.
-HINTS = "B ROOM / C COLOUR / M MASK / Q EXIT"
+HINTS = "B ROOM / C COLOUR / R REC / Q EXIT"
 ROOM_HINTS = "K OK / B RECORD AGAIN / Q EXIT"
 COLOUR_HINTS = "K KEEP / C AGAIN / X CANCEL"
 CLOTH_IN_ROOM = 0.04  # A keyed area this big in the room picture is probably the cloth.
@@ -271,19 +276,34 @@ def adjust_lighting(background, gains):
     return cv2.transform(background, np.diag(gains).astype(np.float32))
 
 
+def fitted_shape(shape, rotate, max_w, max_h):
+    """(height, width) of a camera frame once prepare() has scaled and turned it.
+
+    The limit fits either way round, so a portrait picture isn't shrunk to fit a
+    landscape box.
+    """
+    h, w = shape[:2]
+    ratio = min(1.0, max(max_w, max_h) / max(h, w), min(max_w, max_h) / min(h, w))
+    if ratio < 1:
+        h, w = max(1, round(h * ratio)), max(1, round(w * ratio))
+    return (w, h) if rotate in (90, 270) else (h, w)
+
+
+def shrink(image, shape):
+    """Scale an image to (height, width) = shape; the same image if it already fits."""
+    if image.shape[:2] == tuple(shape):
+        return image
+    return cv2.resize(image, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
+
+
 def prepare(original, rotate, max_w, max_h, mirror):
     """Scale a camera frame to fit the size limit, turn it and mirror it as asked.
 
     Scaling first means a 1080p phone frame is shrunk before it is turned, which takes
-    0.7 ms instead of 3.3 ms. The limit fits either way round, so a portrait picture
-    isn't shrunk to fit a landscape box.
+    0.7 ms instead of 3.3 ms.
     """
-    long_side, short_side = max(original.shape[:2]), min(original.shape[:2])
-    ratio = min(1.0, max(max_w, max_h) / long_side, min(max_w, max_h) / short_side)
-    if ratio < 1:
-        original = cv2.resize(original, (max(1, round(original.shape[1] * ratio)),
-                                        max(1, round(original.shape[0] * ratio))),
-                              interpolation=cv2.INTER_AREA)
+    h, w = fitted_shape(original.shape, 0, max_w, max_h)
+    original = shrink(original, (h, w))
     if rotate:
         original = cv2.rotate(original, ROTATIONS[rotate])
     return cv2.flip(original, 1) if mirror else original
@@ -322,6 +342,75 @@ def save_room(folder, room):
     folder.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(folder / "room.png"), room):
         raise OSError(f"could not save the room picture in {folder}")
+
+
+def open_writer(path, size, fps):
+    """An MP4 writer: H.264 through Windows Media Foundation when there is one (5 ms
+    a 1080x1920 frame, and what Instagram expects), else MPEG-4 through FFmpeg."""
+    attempts = [(cv2.CAP_MSMF, "H264")] if sys.platform == "win32" else []
+    attempts += [(cv2.CAP_FFMPEG, "avc1"), (cv2.CAP_FFMPEG, "mp4v")]
+    for api, codec in attempts:
+        writer = cv2.VideoWriter(str(path), api, cv2.VideoWriter_fourcc(*codec), fps, size)
+        if writer.isOpened():
+            return writer
+        writer.release()
+    raise OSError(f"no video encoder could write {path}")
+
+
+class Recorder:
+    """Write the clean picture, with no labels, to an MP4 at a steady frame rate.
+
+    Frames are written by the clock: when the camera runs faster than the video, some
+    are left out, and when it runs slower, the last one is repeated, so the video plays
+    at real speed. Encoding runs on its own thread so it doesn't slow the picture.
+    """
+
+    def __init__(self, fps=RECORD_FPS):
+        self.fps = fps
+        self.writer = self.path = None
+
+    @property
+    def active(self):
+        return self.writer is not None
+
+    def start(self, path, shape, now):
+        """Record frames of (height, width) = shape; H.264 needs both sides even."""
+        self.size = (max(2, shape[1] // 2 * 2), max(2, shape[0] // 2 * 2))
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.writer = open_writer(path, self.size, self.fps)
+        self.path, self.started, self.written = Path(path), now, 0
+        self.queue = queue.Queue(maxsize=30)
+        self.thread = threading.Thread(target=self._encode, args=(self.writer, self.queue),
+                                       daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _encode(writer, frames):
+        while (frame := frames.get()) is not None:
+            writer.write(frame)
+
+    def seconds(self, now):
+        return now - self.started if self.active else 0.0
+
+    def write(self, frame, now):
+        if not self.active:
+            return
+        if frame.shape[1::-1] != self.size:
+            frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+        due = int((now - self.started) * self.fps) + 1
+        while self.written < due:
+            self.queue.put(frame)
+            self.written += 1
+
+    def stop(self):
+        """Finish the file; returns (path, seconds of video), or None if not recording."""
+        if not self.active:
+            return None
+        self.queue.put(None)
+        self.thread.join()
+        self.writer.release()
+        self.writer = None
+        return self.path, self.written / self.fps
 
 
 class BackgroundCapture:
@@ -566,6 +655,9 @@ def run(argv=None):
                              "one folder per camera (default: saved)")
     parser.add_argument("--no-save", action="store_true",
                         help="don't load or save the room picture and cloth colour")
+    parser.add_argument("--record-dir", default="recordings", metavar="DIR",
+                        help="R saves videos of the effect here, without any labels "
+                             "(default: recordings)")
     parser.add_argument("--snapshot-dir", metavar="DIR",
                         help="after READY, save camera | mask | result images here")
     parser.add_argument("--snapshot-every", type=float, default=3, metavar="SECONDS")
@@ -593,7 +685,7 @@ def run(argv=None):
             if not 0 <= value <= 255:
                 parser.error("saturation and brightness must be between 0 and 255")
             key = replace(key, **{field: value})
-    camera = None
+    camera = recorder = None
     try:
         if args.self_test:
             self_test()
@@ -614,11 +706,16 @@ def run(argv=None):
             camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             # Bound processing and background memory even if a camera returns 4K.
             max_w, max_h = 1280, 720
+        # The room picture and videos keep the camera's full resolution (a phone's
+        # 1080x1920); the cloth is found on the smaller picture to keep it fast.
+        full_w, full_h = RECORD_MAX if stream else (max_w, max_h)
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(WINDOW, args.width, args.height)
         capture = BackgroundCapture(args.countdown, args.samples)
         calibration = Calibration()
         motion = MotionCheck()
+        recorder = Recorder()
+        room_source = room = None  # The room picture, and that picture at preview size.
         gains = None  # Lighting correction for the room picture, smoothed over frames.
         # Nothing recorded is used until the user has checked it and pressed K.
         room_pending = False  # The room picture is waiting for K.
@@ -633,39 +730,47 @@ def run(argv=None):
             Path(args.snapshot_dir).mkdir(parents=True, exist_ok=True)
         if args.color is None and saved_key:
             print(f"Using the saved cloth colour: {key_options(saved_key)}")
-        if saved_room is not None:
-            print("Found the saved room picture: check it and press K to use it, "
-                  "or B to record the room again.")
-        else:
-            print("Setup: step out of view with the cloth while the room is recorded. "
-                  "Then check the picture and press K.")
         print("B: record the room again | C: measure the cloth colour | K: OK | "
-              "X: cancel a measured colour | M: mask + colour sliders | Q/Esc: quit")
+              "X: cancel a measured colour | R: start/stop a video | "
+              "M: mask + colour sliders | Q/Esc: quit")
         while True:
             ok, original = camera.read()
             if not ok or original is None:
                 raise RuntimeError(camera_help(args.camera))
-            frame = prepare(original, args.rotate, max_w, max_h, mirror)
             now = time.perf_counter()
+            full_shape = fitted_shape(original.shape, args.rotate, full_w, full_h)
             if first_frame:
                 if stream or args.rotate:  # A phone or portrait picture isn't 4:3.
-                    cv2.resizeWindow(WINDOW, frame.shape[1], frame.shape[0])
-                if saved_room is not None and saved_room.shape == frame.shape:
+                    small_h, small_w = fitted_shape(original.shape, args.rotate, max_w, max_h)
+                    cv2.resizeWindow(WINDOW, small_w, small_h)
+                if saved_room is not None and saved_room.shape[:2] == full_shape:
                     # Start from last time's room, but only once the user has checked it.
                     capture.background = saved_room
                     room_pending = room_from_disk = True
                     motion.reset(saved_room)
+                    print("Found the saved room picture: check it and press K to use it, "
+                          "or B to record the room again.")
                 else:
                     if saved_room is not None:
-                        print("The saved room picture is a different size; recording a new one.")
+                        print("The saved room picture is a different size, so the room "
+                              "is recorded again.")
+                    print("Setup: step out of view with the cloth while the room is "
+                          "recorded. Then check the picture and press K.")
                     capture.start(now)
                 first_frame = False
-            if capture.background is not None and capture.background.shape != frame.shape:
+            if capture.background is not None and capture.background.shape[:2] != full_shape:
                 capture.background = None
                 capture.start(now)
                 room_pending = False
                 motion.reset()
-            if capture.update(frame, now):
+            # The full-size picture is only made when it is needed: it costs about 10 ms.
+            if capture.active or recorder.active:
+                full = prepare(original, args.rotate, full_w, full_h, mirror)
+                frame = prepare(full, 0, max_w, max_h, False)
+            else:
+                full = None
+                frame = prepare(original, args.rotate, max_w, max_h, mirror)
+            if capture.update(full, now):
                 room_pending, room_from_disk = True, False
                 gains = None
                 motion.reset(capture.background)
@@ -681,29 +786,41 @@ def run(argv=None):
                 pending_key = measured
                 print(f"Colour measured: {key_options(measured)}\nPink shows what will "
                       "vanish. K: keep it | C: measure again | X: cancel")
+            if capture.background is not room_source:
+                room_source = capture.background
+                room = None if room_source is None else shrink(room_source, frame.shape[:2])
             alpha = cloth_alpha(frame, key, min_spot)
             effect_on = False
+            recording = None  # What goes into the video: the picture with no labels.
             cloth_in_room = False
             # What to show, most urgent first: recording, the room picture to check,
             # measuring the cloth, the measured colour to check, then the effect itself.
             if capture.active or calibration.active:
                 output = frame.copy()
             elif room_pending:
-                room_alpha = cloth_alpha(capture.background, key, min_spot)
+                room_alpha = cloth_alpha(room, key, min_spot)
                 cloth_in_room = largest_spot(room_alpha) >= CLOTH_IN_ROOM
-                output = highlight(capture.background, room_alpha)
+                output = highlight(room, room_alpha)
                 if room_from_disk:  # Has the camera moved since that picture was taken?
                     motion.update(frame, now)
             elif pending_key:
                 output = highlight(frame, cloth_alpha(frame, pending_key, min_spot))
-            elif capture.background is not None:
-                latest = match_lighting(frame, capture.background, alpha)
+            elif room is not None:
+                latest = match_lighting(frame, room, alpha)
                 gains = latest if gains is None else 0.8 * gains + 0.2 * latest
-                output = composite(frame, adjust_lighting(capture.background, gains), alpha)
+                output = composite(frame, adjust_lighting(room, gains), alpha)
                 motion.update(frame, now)
                 effect_on = True
+                if recorder.active:  # The same effect at full size, for the video.
+                    recording = composite(
+                        full, adjust_lighting(room_source, gains),
+                        cv2.resize(alpha, full.shape[1::-1], interpolation=cv2.INTER_LINEAR))
             else:
                 output = frame.copy()
+            if recorder.active:
+                # While the room or the colour is being set, the video shows the plain
+                # camera picture, never the pink check or any label.
+                recorder.write(full if recording is None else recording, now)
             current = 1 / max(now - previous, 1e-6)
             fps = current if not fps else 0.9 * fps + 0.1 * current
             previous = now
@@ -728,6 +845,10 @@ def run(argv=None):
                 chip(output, "READY / HOLD UP CLOTH", 20, 66)
                 if motion.moved:
                     chip(output, "CAMERA MOVED / PRESS B", 20, 112, color=WARN)
+            if recorder.active:  # Only in this window: the video itself has no labels.
+                seconds = int(recorder.seconds(now))
+                chip(output, f"REC {seconds // 60}:{seconds % 60:02d}", max(20, w - 110), 66,
+                     color=WARN)
             chip(output, hints, 20, h - 48, scale=0.42)
             if calibration.active:
                 x, y, side = calibration.box(frame.shape)
@@ -780,6 +901,18 @@ def run(argv=None):
                 pending_key = None
                 calibration.announce("KEPT THE OLD COLOUR", time.perf_counter())
                 print(f"Measured colour cancelled. Still using: {key_options(key)}")
+            elif pressed in (ord("r"), ord("R")):
+                if recorder.active:
+                    path, seconds = recorder.stop()
+                    print(f"Video saved: {path} ({seconds:.1f} s)")
+                else:
+                    path = Path(args.record_dir) / time.strftime("cloak-%Y%m%d-%H%M%S.mp4")
+                    try:
+                        recorder.start(path, full_shape, time.perf_counter())
+                        print(f"Recording {recorder.size[0]}x{recorder.size[1]} to {path}. "
+                              "Press R again to stop.")
+                    except OSError as exc:
+                        print(f"Couldn't start the video: {exc}", file=sys.stderr)
             elif pressed in (ord("m"), ord("M")):
                 show_mask = not show_mask
                 if show_mask:
@@ -796,6 +929,9 @@ def run(argv=None):
         print(f"Invisibility cloak: {exc}", file=sys.stderr)
         return 1
     finally:
+        if recorder is not None and recorder.active:
+            path, seconds = recorder.stop()  # Finish the file so it plays.
+            print(f"Video saved: {path} ({seconds:.1f} s)")
         if camera is not None:
             camera.release()
             cv2.destroyAllWindows()

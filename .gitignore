@@ -11,3 +11,6 @@ wheels/
 
 # Room pictures and cloth colours remembered between runs (photos of your room)
 saved/
+
+# Videos recorded with R
+recordings/

@@ -39,12 +39,33 @@ lines up with the recorded room.
 | K | OK: accept the recorded room, or keep a measured colour |
 | C | Measure the cloth colour: hold the cloth over the box, then check what turns pink |
 | X | Cancel a measured colour and keep the old one |
+| R | Start or stop a video of the effect |
 | M | Show the mask, with colour sliders |
 | Q / Esc | Quit |
 
 Make sure nobody is in view while the room is recorded: anyone in that picture shows
 through the cloth as a ghost. Keep the coloured side of the cloth towards the camera;
 the pale back, or the cloth turned edge-on to the light, isn't detected.
+
+## Record a video (Instagram Reels)
+
+Press **R** to start recording and **R** again to stop. Each video is saved in the
+`recordings` folder as an MP4 named by date and time, such as
+`recordings/cloak-20261226-153012.mp4`.
+
+- The video holds only the picture: none of the labels, hints or **REC** timer shown
+  in the window.
+- It is recorded at the camera's full resolution (up to 1920 pixels on the long side):
+  with the phone upright that is **1080x1920**, the size Reels use. The window stays
+  small so the effect stays fast.
+- It plays at real speed at 30 frames a second, H.264, so it can be uploaded as it is.
+- While the room or the cloth colour is being set, the video shows the plain camera
+  picture, never the pink check.
+- Quitting with **Q** while recording finishes the video too. Closing the console
+  window instead can leave the file unplayable.
+
+A minute of video is about 500 MB, because the laptop's encoder keeps the quality high;
+Instagram compresses it on upload. To record somewhere else, use `--record-dir DIR`.
 
 ## Use a phone as the camera
 
@@ -86,9 +107,9 @@ it high:
 
 - Light the room well. In dim light the phone keeps its shutter open longer and sends
   fewer frames.
-- In IP Webcam, set **Video resolution** to 640x480 (or 1280x720) and **Quality** to
-  about 50. Each 1080p frame takes the laptop 6 ms to unpack, against 1 ms at 640x360,
-  and the smaller stream is steadier over Wi-Fi.
+- Keep IP Webcam's **Video resolution** at 1920x1080 for Reels: videos are recorded
+  at the phone's resolution. If you only want the live effect, 640x480 is lighter on
+  Wi-Fi (each 1080p frame takes the laptop 6 ms to unpack, against 1 ms at 640x360).
 - Set the **FPS limit** in IP Webcam to 30 or more, not lower.
 - Close other programs that use the camera stream (such as the app's browser page).
 
@@ -152,7 +173,7 @@ This webcam runs at 30 FPS at 640x480 (the default) but only 10 FPS at 1280x720
 (`--width 1280 --height 720`).
 
 Other options: `--camera 1` (or a phone stream URL), `--rotate 90`, `--countdown 10`,
-`--samples 30`, `--mirror` / `--no-mirror`, `--min-spot 3`, `--save-dir DIR`,
+`--samples 30`, `--mirror` / `--no-mirror`, `--min-spot 3`, `--record-dir DIR`, `--save-dir DIR`,
 `--no-save`, `--color red` (the original video's red felt).
 
 ## Tests
